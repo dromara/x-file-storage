@@ -2,6 +2,7 @@ package org.dromara.x.file.storage.core.file;
 
 import java.io.IOException;
 import java.nio.charset.Charset;
+import java.util.Locale;
 import javax.servlet.http.HttpServletRequest;
 import lombok.Getter;
 import lombok.Setter;
@@ -21,7 +22,7 @@ public class JavaxHttpServletRequestFileWrapperAdapter implements FileWrapperAda
         if (source instanceof HttpServletRequest) {
             HttpServletRequest request = (HttpServletRequest) source;
             String contentType = request.getContentType();
-            return contentType != null && contentType.toLowerCase().trim().startsWith("multipart/form-data");
+            return contentType != null && contentType.toLowerCase(Locale.ROOT).trim().startsWith("multipart/form-data");
         }
         return source instanceof HttpServletRequestFileWrapper;
     }
