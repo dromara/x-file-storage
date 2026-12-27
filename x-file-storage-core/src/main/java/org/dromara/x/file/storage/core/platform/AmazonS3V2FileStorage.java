@@ -17,6 +17,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -118,17 +119,14 @@ public class AmazonS3V2FileStorage implements FileStorage {
                                     ++i) // 设置分片号。每一个上传的分片都有一个分片号，取值范围是1~10000，如果超出此范围，AmazonS3将返回InvalidArgument错误码。
                             .contentLength((long) bytes.length)
                             .build();
-                    RequestBody body;
-                    if (listener != null) {
-                        body = RequestBody.fromInputStream(
-                                new InputStreamPlus(
-                                        new ByteArrayInputStream(bytes),
-                                        currentSize -> ProgressListener.quickProgress(
-                                                listener, progressSize.get() + currentSize, fileInfo.getSize())),
-                                bytes.length);
-                    } else {
-                        body = RequestBody.fromBytes(bytes);
-                    }
+                    RequestBody body = retryableRequestBody(
+                            bytes,
+                            listener == null
+                                    ? null
+                                    : () -> new InputStreamPlus(
+                                            new ByteArrayInputStream(bytes),
+                                            currentSize -> ProgressListener.quickProgress(
+                                                    listener, progressSize.get() + currentSize, fileInfo.getSize())));
                     partList.add(CompletedPart.builder()
                             .partNumber(i)
                             .eTag(client.uploadPart(part, body).eTag())
@@ -144,6 +142,12 @@ public class AmazonS3V2FileStorage implements FileStorage {
                         .build());
                 if (listener != null) listener.finish();
             } else { // 普通上传
+                // 普通上传的文件小于分片阈值，先读入内存再构造可重放的 RequestBody，
+                // 否则一次性流被首次尝试消费后，SDK 重试时会因流不支持 mark/reset 抛
+                // IllegalStateException，并掩盖首次失败的真实异常（见 #365）
+                byte[] bytes = IoUtil.readBytes(in);
+                if (bytes == null) bytes = new byte[0];
+                byte[] content = bytes;
                 client.putObject(
                         setMetadata(
                                         PutObjectRequest.builder()
@@ -151,8 +155,12 @@ public class AmazonS3V2FileStorage implements FileStorage {
                                                 .key(newFileKey),
                                         fileInfo)
                                 .build(),
-                        RequestBody.fromInputStream(
-                                new InputStreamPlus(in, listener, fileInfo.getSize()), fileInfo.getSize()));
+                        retryableRequestBody(
+                                content,
+                                listener == null
+                                        ? null
+                                        : () -> new InputStreamPlus(
+                                                new ByteArrayInputStream(content), listener, fileInfo.getSize())));
             }
             if (fileInfo.getSize() == null) fileInfo.setSize(in.getProgressSize());
             byte[] thumbnailBytes = pre.getThumbnailBytes();
@@ -189,6 +197,16 @@ public class AmazonS3V2FileStorage implements FileStorage {
             }
             throw ExceptionFactory.upload(fileInfo, platform, e);
         }
+    }
+
+    /**
+     * 构造可重放的 RequestBody：SDK 重试时会再次调用 contentStreamProvider.newStream()，
+     * 因此每次都必须返回一个从头开始的新流，不能复用已被消费的一次性流。
+     * 无进度监听时直接用字节数组；有监听时通过 Supplier 每次新建带监听的流。
+     */
+    static RequestBody retryableRequestBody(byte[] bytes, Supplier<InputStream> streamSupplier) {
+        if (streamSupplier == null) return RequestBody.fromBytes(bytes);
+        return RequestBody.fromContentProvider(streamSupplier::get, bytes.length, "application/octet-stream");
     }
 
     @Override
